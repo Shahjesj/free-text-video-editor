@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Free Text Video Editor — edit video by editing text</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --text:#f1f5f9; --muted:#94a3b8;
+          --accent:#f97316; --accent2:#fb923c; --danger:#ef4444; --ok:#22c55e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+         background:var(--bg); color:var(--text); }
+  header { padding:22px 28px 8px; }
+  header h1 { margin:0; font-size:26px; }
+  header h1 span { color:var(--accent2); }
+  header p { color:var(--muted); margin:6px 0 0; }
+  main { max-width:980px; margin:0 auto; padding:18px 20px 40px; }
+  .card { background:var(--card); border-radius:14px; padding:18px 20px; margin-bottom:16px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:9px;
+           padding:10px 16px; font-size:14px; cursor:pointer; font-weight:600; }
+  button.ghost { background:#334155; }
+  button.danger { background:var(--danger); }
+  button:disabled { opacity:.45; cursor:default; }
+  input[type=file] { color:var(--muted); }
+  select { background:#334155; color:var(--text); border:0; border-radius:8px; padding:9px; }
+  #status { color:var(--muted); font-size:14px; }
+  #status b { color:var(--ok); }
+  #player { width:100%; margin-top:12px; border-radius:10px; background:#000; }
+  #transcript { line-height:2.1; font-size:17px; }
+  .word { cursor:pointer; padding:2px 3px; border-radius:5px; }
+  .word:hover { background:#334155; }
+  .word.deleted { background:#7f1d1d; color:#fca5a5; text-decoration:line-through; }
+  .word.filler { border-bottom:2px dotted var(--accent2); }
+  .hint { color:var(--muted); font-size:13px; margin-top:10px; }
+  .stats { display:flex; gap:18px; color:var(--muted); font-size:14px; flex-wrap:wrap; }
+  .stats b { color:var(--text); }
+  footer { text-align:center; color:var(--muted); font-size:12px; padding-bottom:24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Free Text Video Editor <span>— edit video by editing text</span></h1>
+  <p>Upload audio or video. It transcribes locally with Whisper. Click words to delete them —
+     the matching audio/video is cut out. Free forever, no account, nothing leaves your computer.</p>
+</header>
+<main>
+  <div class="card">
+    <div class="row">
+      <input type="file" id="file" accept="audio/*,video/*">
+      <select id="model" title="Whisper model (tiny is fastest)">
+        <option value="tiny">tiny — fastest</option>
+        <option value="base">base — more accurate</option>
+        <option value="small">small — most accurate</option>
+      </select>
+      <button id="uploadBtn">Transcribe</button>
+      <span id="status">No file yet.</span>
+    </div>
+    <audio id="player" controls style="display:none"></audio>
+  </div>
+
+  <div class="card" id="editorCard" style="display:none">
+    <div class="stats" id="stats"></div>
+    <div id="transcript"></div>
+    <p class="hint">Click a word to delete it (red = will be cut). Dotted underline = filler word (um / uh).
+       Click again to restore it.</p>
+    <div class="row">
+      <button id="fillerBtn" class="ghost">Remove all filler words</button>
+      <button id="restoreBtn" class="ghost">Restore all</button>
+      <button id="exportWav">Export edited audio (WAV)</button>
+      <button id="exportMp3">Export edited audio (MP3)</button>
+      <button id="exportMp4">Export edited video (MP4)</button>
+      <button id="exportTxt" class="ghost">Export edited transcript</button>
+    </div>
+  </div>
+</main>
+<footer>Free Text Video Editor — not affiliated with Descript. Transcription (Whisper) and cutting (ffmpeg) run on your computer.</footer>
+
+<script>
+let jobId = null, transcript = null, isVideo = false, mediaUrl = null;
+
+const $ = id => document.getElementById(id);
+const statusEl = $("status");
+
+function render() {
+  const words = transcript.words;
+  const deleted = words.filter(w => w.deleted).length;
+  $("stats").innerHTML =
+    `<span>Duration <b>${transcript.duration.toFixed(1)}s</b></span>` +
+    `<span>Words <b>${words.length}</b></span>` +
+    `<span>Deleted <b>${deleted}</b></span>` +
+    `<span>Kept <b>${(transcript.duration - deleted * 0.3).toFixed(1)}s approx</b></span>`;
+  $("transcript").innerHTML = words.map(w =>
+    `<span class="word${w.deleted ? " deleted" : ""}${["um","uh","umm","uhh","hmm","er","ah"].includes(w.text.toLowerCase().replace(/[^a-z]/g,"")) ? " filler" : ""}"
+       data-id="${w.id}" title="${w.start.toFixed(2)}s – ${w.end.toFixed(2)}s">${w.text}</span>`
+  ).join(" ");
+  document.querySelectorAll(".word").forEach(el => el.onclick = () => {
+    const w = transcript.words.find(x => x.id == el.dataset.id);
+    w.deleted = !w.deleted; render();
+  });
+}
+
+async function postJson(url, body) {
+  const r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"},
+                            body: JSON.stringify(body || {})});
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+$("uploadBtn").onclick = async () => {
+  const f = $("file").files[0];
+  if (!f) { statusEl.textContent = "Pick an audio or video file first."; return; }
+  statusEl.textContent = "Transcribing locally… (first run downloads the tiny Whisper model, ~75 MB)";
+  const fd = new FormData(); fd.append("file", f); fd.append("model", $("model").value);
+  try {
+    const r = await fetch("/api/transcribe", {method:"POST", body: fd});
+    if (!r.ok) throw new Error(await r.text());
+    const data = await r.json();
+    jobId = data.job_id; transcript = data.transcript; isVideo = data.is_video;
+    mediaUrl = URL.createObjectURL(f);
+    const player = $("player");
+    player.src = mediaUrl; player.style.display = "block";
+    if (isVideo) { player.outerHTML = `<video id="player" controls style="display:block"></video>`;
+                   document.getElementById("player").src = mediaUrl; }
+    $("editorCard").style.display = "block";
+    statusEl.innerHTML = `<b>Done.</b> ${data.word_count} words in ${data.duration}s (${data.language}). Click words to cut them.`;
+    render();
+  } catch (e) { statusEl.textContent = "Failed: " + e.message; }
+};
+
+$("fillerBtn").onclick = async () => {
+  const data = await postJson(`/api/jobs/${jobId}/delete-fillers`);
+  transcript = data.transcript; render();
+  statusEl.innerHTML = `<b>Removed ${data.removed} filler words.</b>`;
+};
+$("restoreBtn").onclick = () => { transcript.words.forEach(w => w.deleted = false); render(); };
+
+async function exportFmt(fmt) {
+  statusEl.textContent = "Exporting…";
+  await postJson(`/api/jobs/${jobId}/edit`, {deleted_ids: transcript.words.filter(w => w.deleted).map(w => w.id)});
+  const r = await fetch(`/api/jobs/${jobId}/export`, {method:"POST",
+    headers:{"Content-Type":"application/json"}, body: JSON.stringify({format: fmt})});
+  if (!r.ok) { statusEl.textContent = "Export failed: " + await r.text(); return; }
+  const blob = await r.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = `edited.${fmt}`; a.click();
+  statusEl.innerHTML = `<b>Exported edited.${fmt}</b> — deleted words are gone.`;
+}
+$("exportWav").onclick = () => exportFmt("wav");
+$("exportMp3").onclick = () => exportFmt("mp3");
+$("exportMp4").onclick = () => exportFmt("mp4");
+$("exportTxt").onclick = async () => {
+  await postJson(`/api/jobs/${jobId}/edit`, {deleted_ids: transcript.words.filter(w => w.deleted).map(w => w.id)});
+  window.open(`/api/jobs/${jobId}/transcript.txt`, "_blank");
+};
+</script>
+</body>
+</html>
